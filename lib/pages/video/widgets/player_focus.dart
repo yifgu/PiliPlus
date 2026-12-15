@@ -5,7 +5,6 @@ import 'dart:math' as math;
 import 'package:PiliPlus/pages/common/common_intro_controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
-import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:collection/collection.dart';
@@ -101,6 +100,7 @@ class PlayerFocus extends StatelessWidget {
 
   bool _handleKey(BuildContext context, KeyEvent event) {
     final key = event.logicalKey;
+    final capabilities = plPlayerController.capabilities;
 
     final isKeyQ = key == LogicalKeyboardKey.keyQ;
     if (isKeyQ || key == LogicalKeyboardKey.keyR) {
@@ -133,7 +133,7 @@ class PlayerFocus extends StatelessWidget {
     }
 
     if (key == .arrowLeft) {
-      if (!plPlayerController.isLive) {
+      if (!plPlayerController.isLive && capabilities.canSeek) {
         if (event is KeyDownEvent) {
           if (hasPlayer) {
             plPlayerController
@@ -158,7 +158,9 @@ class PlayerFocus extends StatelessWidget {
     if (key == LogicalKeyboardKey.arrowRight) {
       if (!plPlayerController.isLive) {
         if (event is KeyDownEvent) {
-          if (hasPlayer && !plPlayerController.longPressStatus.value) {
+          if (hasPlayer &&
+              capabilities.canChangeSpeed &&
+              !plPlayerController.longPressStatus.value) {
             plPlayerController
               ..longPressTimer?.cancel()
               ..longPressTimer = Timer(
@@ -173,7 +175,7 @@ class PlayerFocus extends StatelessWidget {
           if (hasPlayer) {
             if (plPlayerController.longPressStatus.value) {
               plPlayerController.setLongPressStatus(false);
-            } else {
+            } else if (capabilities.canSeek) {
               plPlayerController.onForward(
                 plPlayerController.fastForBackwardDuration,
               );
@@ -187,22 +189,14 @@ class PlayerFocus extends StatelessWidget {
     if (event is KeyDownEvent) {
       switch (key) {
         case LogicalKeyboardKey.space:
-          if (plPlayerController.isLive || canPlay!()) {
-            if (hasPlayer) {
-              plPlayerController.onDoubleTapCenter();
-            }
+          if ((plPlayerController.isLive || canPlay!()) &&
+              hasPlayer &&
+              capabilities.canPlayPause) {
+            plPlayerController.onDoubleTapCenter();
           }
           return true;
 
         case LogicalKeyboardKey.keyF:
-          final isFullScreen = this.isFullScreen;
-          if (isFullScreen &&
-              !plPlayerController.useMedia3.value &&
-              plPlayerController.controlsLock.value) {
-            plPlayerController
-              ..controlsLock.value = false
-              ..showControls.value = false;
-          }
           plPlayerController.triggerFullScreen(
             status: !isFullScreen,
             inAppFullScreen: HardwareKeyboard.instance.isShiftPressed,
@@ -210,20 +204,22 @@ class PlayerFocus extends StatelessWidget {
           return true;
 
         case LogicalKeyboardKey.keyD:
-          final newVal = !plPlayerController.enableShowDanmakuAdaptive.value;
-          plPlayerController.enableShowDanmakuAdaptive.value = newVal;
-          if (!plPlayerController.tempPlayerConf) {
-            GStorage.setting.put(
-              plPlayerController.isLive
-                  ? SettingBoxKey.enableShowLiveDanmaku
-                  : SettingBoxKey.enableShowDanmaku,
-              newVal,
-            );
+          if (capabilities.supportsDanmaku) {
+            final newVal = !plPlayerController.enableShowDanmakuAdaptive.value;
+            plPlayerController.enableShowDanmakuAdaptive.value = newVal;
+            if (!plPlayerController.tempPlayerConf) {
+              GStorage.setting.put(
+                plPlayerController.isLive
+                    ? SettingBoxKey.enableShowLiveDanmaku
+                    : SettingBoxKey.enableShowDanmaku,
+                newVal,
+              );
+            }
           }
           return true;
 
         case LogicalKeyboardKey.keyP:
-          if (PlatformUtils.isDesktop && hasMpvPlayer && !isFullScreen) {
+          if (capabilities.supportsDesktopPip && !isFullScreen) {
             plPlayerController
               ..toggleDesktopPip()
               ..controlsLock.value = false
@@ -232,25 +228,29 @@ class PlayerFocus extends StatelessWidget {
           return true;
 
         case LogicalKeyboardKey.keyM:
-          if (hasMpvPlayer) {
-            final isMuted = !plPlayerController.isMuted;
-            plPlayerController.setVolumeCapped(
-              plPlayerController.videoPlayerController,
-              isMuted ? 0 : plPlayerController.volume.value,
-            );
-            plPlayerController.isMuted = isMuted;
-            SmartDialog.showToast('${isMuted ? '' : '取消'}静音');
+          if (capabilities.supportsMute) {
+            if (plPlayerController.videoPlayerController case final player?) {
+              final isMuted = !plPlayerController.isMuted;
+              plPlayerController.setVolumeCapped(
+                player,
+                isMuted ? 0 : plPlayerController.volume.value,
+              );
+              plPlayerController.isMuted = isMuted;
+              SmartDialog.showToast('${isMuted ? '' : '取消'}静音');
+            }
           }
           return true;
 
         case LogicalKeyboardKey.keyS:
-          if (hasMpvPlayer && (isFullScreen || plPlayerController.isDesktopPip)) {
+          if (capabilities.supportsScreenshot &&
+              (isFullScreen || plPlayerController.isDesktopPip)) {
             plPlayerController.takeScreenshot();
           }
           return true;
 
         case LogicalKeyboardKey.keyL:
-          if (isFullScreen || plPlayerController.isDesktopPip) {
+          if (capabilities.canLockControls &&
+              (isFullScreen || plPlayerController.isDesktopPip)) {
             plPlayerController.onLockControl(
               !plPlayerController.controlsLock.value,
             );
@@ -261,14 +261,18 @@ class PlayerFocus extends StatelessWidget {
           if (onSkipSegment?.call() ?? false) {
             return true;
           }
-          onSendDanmaku();
+          if (capabilities.supportsDanmaku) {
+            onSendDanmaku();
+          }
           return true;
       }
 
       if (!plPlayerController.isLive) {
         final isDigit1 = key == LogicalKeyboardKey.digit1;
         if (isDigit1 || key == LogicalKeyboardKey.digit2) {
-          if (HardwareKeyboard.instance.isShiftPressed && hasPlayer) {
+          if (HardwareKeyboard.instance.isShiftPressed &&
+              hasPlayer &&
+              capabilities.canChangeSpeed) {
             final speed = isDigit1 ? 1.0 : 2.0;
             if (speed != plPlayerController.playbackSpeed) {
               plPlayerController.setPlaybackSpeed(speed);
@@ -317,7 +321,9 @@ class PlayerFocus extends StatelessWidget {
             return true;
 
           case LogicalKeyboardKey.comma || LogicalKeyboardKey.period:
-            if (hasPlayer && !plPlayerController.longPressStatus.value) {
+            if (hasPlayer &&
+                capabilities.canChangeSpeed &&
+                !plPlayerController.longPressStatus.value) {
               _stepPlaybackSpeed(isIncrease: key == LogicalKeyboardKey.period);
             }
             return true;

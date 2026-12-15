@@ -3,6 +3,7 @@ package com.example.piliplus
 import java.net.URI
 
 internal data class Media3Request(
+    val sessionId: Long,
     val video: String,
     val audio: String?,
     val positionMs: Long,
@@ -19,14 +20,21 @@ internal data class Media3Request(
     companion object {
         fun parse(arguments: Any?): Media3Request {
             require(arguments is Map<*, *>) { "Missing Media3 arguments" }
+            val sessionId = Media3Protocol.parseSessionIdValue(arguments["sessionId"])
             val video = source(arguments["video"])
             val audio = arguments["audio"]?.let(::source)
             val rawPosition = arguments["positionMs"]
-            require(rawPosition is Int || rawPosition is Long) { "Invalid playback position" }
+            if (rawPosition !is Int && rawPosition !is Long) {
+                throw Media3ProtocolException(Media3Protocol.ERROR_INVALID_POSITION, "Invalid playback position")
+            }
             val position = (rawPosition as Number).toLong()
-            require(position >= 0) { "Invalid playback position" }
+            if (position < 0) {
+                throw Media3ProtocolException(Media3Protocol.ERROR_INVALID_POSITION, "Invalid playback position")
+            }
             val speed = (arguments["speed"] as? Number)?.toFloat()
-            require(speed != null && speed.isFinite() && speed > 0) { "Invalid playback speed" }
+            if (speed == null || !speed.isFinite() || speed <= 0f) {
+                throw Media3ProtocolException(Media3Protocol.ERROR_INVALID_SPEED, "Invalid playback speed")
+            }
             val rawHeaders = arguments["headers"]
             require(rawHeaders is Map<*, *>) { "Missing HTTP headers" }
             val headers = rawHeaders.entries.associate { (key, value) ->
@@ -48,8 +56,11 @@ internal data class Media3Request(
             require(seekStep is Int || seekStep is Long) { "Invalid seek step" }
             val seekStepMs = (seekStep as Number).toLong()
             require(seekStepMs > 0) { "Invalid seek step" }
-            val timeout = arguments["controlsTimeoutMs"]
-            require(timeout is Int && timeout > 0) { "Invalid controls timeout" }
+            val rawTimeout = arguments["controlsTimeoutMs"]
+            require(rawTimeout is Int || rawTimeout is Long) { "Invalid controls timeout" }
+            val timeoutLong = (rawTimeout as Number).toLong()
+            require(timeoutLong in 1L..Int.MAX_VALUE.toLong()) { "Invalid controls timeout" }
+            val timeout = timeoutLong.toInt()
             val quickDoubleTap = arguments["quickDoubleTap"]
             require(quickDoubleTap is Boolean) { "Invalid double-tap preference" }
             val longPressSpeed = (arguments["longPressSpeed"] as? Number)?.toFloat()
@@ -60,7 +71,7 @@ internal data class Media3Request(
             val accentColor = arguments["accentColor"]
             require(accentColor is Int || accentColor is Long) { "Invalid accent color" }
             return Media3Request(
-                video, audio, position, speed, headers, title, speeds, seekStepMs,
+                sessionId, video, audio, position, speed, headers, title, speeds, seekStepMs,
                 timeout, quickDoubleTap, longPressSpeed, (accentColor as Number).toInt(),
             )
         }

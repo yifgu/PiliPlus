@@ -23,8 +23,9 @@ internal class Media3Controls(
     private val root: ViewGroup,
     private val playerView: PlayerView,
     private val request: Media3Request,
-    private val onEvent: (String, Any?) -> Unit,
+    private val onEvent: (Media3Event) -> Unit,
 ) {
+    private val sessionId = request.sessionId
     private val lock = root.findViewById<ImageButton>(R.id.media3_lock)
     private val feedback = root.findViewById<TextView>(R.id.media3_feedback)
     private val speedButton = root.findViewById<TextView>(R.id.media3_speed)
@@ -37,6 +38,12 @@ internal class Media3Controls(
         seekStep,
         request.longPressSpeed,
     )
+
+    val isSpeedBoosted: Boolean
+        get() = gestures.isSpeedBoosted
+
+    val normalSpeed: Float?
+        get() = gestures.persistentSpeed
     private var dialog: AlertDialog? = null
     private val cutoutAvoidance: Media3CutoutAvoidance
     private var diagnostics = activity.getString(R.string.media3_player_title)
@@ -51,8 +58,12 @@ internal class Media3Controls(
     )
 
     init {
-        root.findViewById<View>(R.id.media3_back).setOnClickListener { onEvent("back", null) }
-        root.findViewById<View>(R.id.media3_fullscreen).setOnClickListener { onEvent("fullscreen", null) }
+        root.findViewById<View>(R.id.media3_back).setOnClickListener {
+            onEvent(Media3Event.Back(sessionId))
+        }
+        root.findViewById<View>(R.id.media3_fullscreen).setOnClickListener {
+            onEvent(Media3Event.Fullscreen(sessionId))
+        }
         root.findViewById<TextView>(R.id.media3_title).text =
             request.title.takeIf { it.isNotBlank() }
                 ?: activity.getString(R.string.media3_player_title)
@@ -168,12 +179,13 @@ internal class Media3Controls(
 
     private fun showSpeeds() {
         val player = playerView.player ?: return
-        val current = player.playbackParameters.speed
+        val current = gestures.persistentSpeed ?: player.playbackParameters.speed
         val speeds = (request.speeds.toList() + current).distinct().sorted()
         showDialog(
             AlertDialog.Builder(activity)
                 .setTitle(R.string.media3_player_speed)
                 .setSingleChoiceItems(speeds.map(::speedLabel).toTypedArray(), speeds.indexOf(current)) { menu, index ->
+                    endSpeedBoost()
                     player.setPlaybackSpeed(speeds[index])
                     menu.dismiss()
                 }
@@ -233,7 +245,7 @@ internal class Media3Controls(
             restoreOrientation()
         }
         root.findViewById<View>(R.id.media3_fullscreen).isEnabled = !locked
-        onEvent("lock", locked)
+        onEvent(Media3Event.Lock(sessionId, locked))
         lock.removeCallbacks(hideLock)
         if (locked) showLock()
     }

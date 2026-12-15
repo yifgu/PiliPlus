@@ -337,6 +337,13 @@ class _ReplyPageState extends CommonRichTextPubPageState<ReplyPage> {
                     final plPlayerController = Get.find<VideoDetailController>(
                       tag: heroTag,
                     );
+                    if (!plPlayerController
+                        .plPlayerController
+                        .capabilities
+                        .supportsScreenshot) {
+                      SmartDialog.showToast('当前播放器不支持截图');
+                      return;
+                    }
                     final res = await plPlayerController
                         .plPlayerController
                         .videoPlayerController

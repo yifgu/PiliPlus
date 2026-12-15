@@ -17,7 +17,7 @@ import io.flutter.plugin.platform.PlatformViewFactory
 
 internal class Media3Bridge(
     private val createSession: (
-        Activity, Media3Request, (String, Any?) -> Unit, (Map<String, Any?>) -> Unit,
+        Activity, Media3Request, (Media3Event) -> Unit, (Media3Event.Closed) -> Unit,
     ) -> Media3Session = ::Media3Session,
 ) : FlutterPlugin, ActivityAware {
     private lateinit var channel: MethodChannel
@@ -43,9 +43,9 @@ internal class Media3Bridge(
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        channel = MethodChannel(binding.binaryMessenger, "com.example.piliplus/media3")
+        channel = MethodChannel(binding.binaryMessenger, Media3Protocol.CHANNEL)
         check(binding.platformViewRegistry.registerViewFactory(
-            "com.example.piliplus/media3_view", viewFactory,
+            Media3Protocol.VIEW_TYPE, viewFactory,
         )) { "Media3 platform view factory is already registered" }
         channel.setMethodCallHandler(::handle)
     }
@@ -93,80 +93,125 @@ internal class Media3Bridge(
         ))
     }
 
+    private fun activeSession(sessionId: Long, result: MethodChannel.Result): Media3Session? {
+        val active = session
+        if (active == null || active.sessionId != sessionId) {
+            result.success(Media3CommandResult.staleSession("Media3 session is not active").toMap())
+            return null
+        }
+        return active
+    }
+
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "open" -> {
+            Media3Protocol.METHOD_OPEN -> {
                 val activity = activity
                 if (activity == null) {
-                    result.error("detached", "Flutter activity is not attached", null)
+                    result.error(Media3Protocol.ERROR_DETACHED, "Flutter activity is not attached", null)
                     return
                 }
                 if (!activityForeground) {
-                    result.error("background", "Media3 requires a foreground activity", null)
+                    result.success(
+                        Media3CommandResult.rejectedForeground("Media3 requires a foreground activity").toMap(),
+                    )
                     return
                 }
                 if (session != null) {
-                    result.error("busy", "Media3 is already open", null)
+                    result.error(Media3Protocol.ERROR_BUSY, "Media3 is already open", null)
                     return
                 }
                 val request = try {
                     Media3Request.parse(call.arguments)
+                } catch (error: Media3ProtocolException) {
+                    result.error(error.code, error.message, null)
+                    return
                 } catch (error: IllegalArgumentException) {
-                    result.error("invalid_source", error.message, null)
+                    result.error(Media3Protocol.ERROR_INVALID_SOURCE, error.message, null)
                     return
                 } catch (error: java.net.URISyntaxException) {
-                    result.error("invalid_source", error.message, null)
+                    result.error(Media3Protocol.ERROR_INVALID_SOURCE, error.message, null)
                     return
                 }
-                val playback = createSession(activity, request, { method, arguments ->
-                    channel.invokeMethod(method, arguments)
-                }) { state ->
-                    session = null
-                    result.success(state)
-                }
+                lateinit var playback: Media3Session
+                playback = createSession(
+                    activity,
+                    request,
+                    { event -> channel.invokeMethod(event.method, event.toMap()) },
+                    { closedEvent ->
+                        if (session === playback) session = null
+                        channel.invokeMethod(closedEvent.method, closedEvent.toMap())
+                    },
+                )
                 session = playback
                 attach()
                 playback.setForeground(activityForeground)
+                result.success(Media3CommandResult.executed().toMap())
                 playback.start()
             }
-            "close" -> {
-                session?.close()
-                result.success(null)
-            }
-            "pause" -> {
-                session?.pause()
-                result.success(null)
-            }
-            "play" -> {
-                result.success(session?.play() ?: false)
-            }
-            "lock" -> {
-                val locked = call.arguments
-                if (locked !is Boolean) {
-                    result.error("invalid_lock", "Invalid controls lock state", null)
+            Media3Protocol.METHOD_CLOSE -> {
+                val sessionId = try {
+                    Media3Protocol.parseSessionId(call.arguments)
+                } catch (error: Media3ProtocolException) {
+                    result.error(error.code, error.message, null)
                     return
                 }
-                session?.setLocked(locked)
-                result.success(null)
+                val active = activeSession(sessionId, result) ?: return
+                active.close()
+                result.success(Media3CommandResult.executed().toMap())
             }
-            "seek" -> {
-                val position = call.arguments
-                if (position !is Number || position.toLong() < 0 ||
-                    (position !is Int && position !is Long)) {
-                    result.error("invalid_position", "Invalid playback position", null)
+            Media3Protocol.METHOD_PAUSE -> {
+                val sessionId = try {
+                    Media3Protocol.parseSessionId(call.arguments)
+                } catch (error: Media3ProtocolException) {
+                    result.error(error.code, error.message, null)
                     return
                 }
-                session?.seek(position.toLong())
-                result.success(null)
+                val active = activeSession(sessionId, result) ?: return
+                active.pause()
+                result.success(Media3CommandResult.executed().toMap())
             }
-            "speed" -> {
-                val speed = (call.arguments as? Number)?.toFloat()
-                if (speed == null || !speed.isFinite() || speed <= 0) {
-                    result.error("invalid_speed", "Invalid playback speed", null)
+            Media3Protocol.METHOD_PLAY -> {
+                val sessionId = try {
+                    Media3Protocol.parseSessionId(call.arguments)
+                } catch (error: Media3ProtocolException) {
+                    result.error(error.code, error.message, null)
                     return
                 }
-                session?.setSpeed(speed)
-                result.success(null)
+                val active = activeSession(sessionId, result) ?: return
+                result.success(active.play().toMap())
+            }
+            Media3Protocol.METHOD_LOCK -> {
+                val (sessionId, locked) = try {
+                    Media3Protocol.parseLockCommand(call.arguments)
+                } catch (error: Media3ProtocolException) {
+                    result.error(error.code, error.message, null)
+                    return
+                }
+                val active = activeSession(sessionId, result) ?: return
+                active.setLocked(locked)
+                result.success(Media3CommandResult.executed().toMap())
+            }
+            Media3Protocol.METHOD_SEEK -> {
+                val (sessionId, positionMs) = try {
+                    Media3Protocol.parseSeekCommand(call.arguments)
+                } catch (error: Media3ProtocolException) {
+                    result.error(error.code, error.message, null)
+                    return
+                }
+                val active = activeSession(sessionId, result) ?: return
+                active.seek(positionMs)
+                result.success(Media3CommandResult.executed().toMap())
+            }
+            Media3Protocol.METHOD_SPEED -> {
+                val (sessionId, speed) = try {
+                    Media3Protocol.parseSpeedCommand(call.arguments)
+                } catch (error: Media3ProtocolException) {
+                    result.error(error.code, error.message, null)
+                    return
+                }
+                val active = activeSession(sessionId, result) ?: return
+                active.setSpeed(speed)
+                result.success(Media3CommandResult.executed().toMap())
             }
             else -> result.notImplemented()
         }
