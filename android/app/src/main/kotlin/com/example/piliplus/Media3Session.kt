@@ -13,6 +13,7 @@ import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -49,6 +50,8 @@ internal class Media3Session(
     private var speed = request.speed
     private var completed = false
     private var returning = false
+    private var foreground = false
+    private var seeked = false
     private var playbackError: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private val previousColorMode = if (Build.VERSION.SDK_INT >= 26) activity.window.colorMode else 0
@@ -57,6 +60,22 @@ internal class Media3Session(
             if (returning) return
             publishState()
             handler.postDelayed(this, 500)
+        }
+    }
+    private val progressListener = object : Player.Listener {
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                seeked = true
+            }
+        }
+
+        override fun onEvents(player: Player, events: Player.Events) {
+            publishState()
         }
     }
 
@@ -119,10 +138,6 @@ internal class Media3Session(
                     }
                 }
 
-                override fun onEvents(player: Player, events: Player.Events) {
-                    publishState()
-                }
-
                 override fun onTracksChanged(tracks: Tracks) {
                     for (group in tracks.groups) {
                         if (group.type != C.TRACK_TYPE_VIDEO) continue
@@ -138,6 +153,7 @@ internal class Media3Session(
                     }
                 }
             })
+            exoPlayer.addListener(progressListener)
             exoPlayer.addAnalyticsListener(object : AnalyticsListener {
                 override fun onVideoDecoderInitialized(
                     eventTime: AnalyticsListener.EventTime,
@@ -162,12 +178,21 @@ internal class Media3Session(
                 videoSource,
                 sources.createMediaSource(mediaItem(audio)),
             )
-            playerView.player = exoPlayer
-            exoPlayer.setMediaSource(source)
-            exoPlayer.seekTo(positionMs)
+            // PlayerView buttons and native gestures must obey the same gate as the channel.
+            playerView.player = object : ForwardingPlayer(exoPlayer) {
+                override fun play() {
+                    this@Media3Session.play()
+                }
+
+                override fun setPlayWhenReady(playWhenReady: Boolean) {
+                    if (playWhenReady) this@Media3Session.play()
+                    else super.setPlayWhenReady(false)
+                }
+            }
+            exoPlayer.setMediaSource(source, request.positionMs)
             exoPlayer.setPlaybackSpeed(speed)
             controls?.updateSpeed()
-            exoPlayer.playWhenReady = true
+            play()
             exoPlayer.prepare()
             if (playerView.useController) playerView.showController()
             handler.post(progress)
@@ -189,8 +214,16 @@ internal class Media3Session(
         }
     }
 
-    fun play() {
-        player?.play()
+    fun setForeground(foreground: Boolean) {
+        this.foreground = foreground
+        if (!foreground) pause()
+    }
+
+    fun play(): Boolean {
+        val player = player ?: return false
+        if (!foreground || returning) return false
+        player.play()
+        return true
     }
 
     fun pause() {
@@ -224,10 +257,13 @@ internal class Media3Session(
         player?.let {
             positionMs = it.currentPosition.coerceAtLeast(0)
             if (it.duration != C.TIME_UNSET) durationMs = it.duration.coerceAtLeast(0)
+            val wasSeeked = seeked
+            seeked = false
             onEvent("state", snapshot() + mapOf(
                 "speed" to it.playbackParameters.speed.toDouble(),
                 "playing" to it.playWhenReady,
                 "buffering" to (it.playbackState == Player.STATE_BUFFERING),
+                "seeked" to wasSeeked,
             ))
         }
     }

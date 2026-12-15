@@ -1,14 +1,19 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:PiliPlus/http/api.dart';
+import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/pages/video/widgets/player_focus.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/media3_player.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
+import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/theme_utils.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart' as material show MaterialApp;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
@@ -53,23 +58,15 @@ void main() {
   late List<Completer<Map<Object?, Object?>>> results;
   late List<MethodCall> calls;
   late int wakeLockChanges;
+  late bool acceptPlay;
+  late Future<void>? lockAcknowledgement;
 
-  Future<void> sendState({
-    int position = 1234,
-    int duration = 60000,
-    double speed = 1,
-    bool playing = true,
-    bool buffering = false,
-  }) async {
+  Future<void> sendEvent(String method, Object? arguments) async {
     final response = Completer<void>();
     await messenger.handlePlatformMessage(
       Media3Player.channel.name,
       const StandardMethodCodec().encodeMethodCall(
-        MethodCall('state', {
-          ..._snapshot(position: position, duration: duration, speed: speed),
-          'playing': playing,
-          'buffering': buffering,
-        }),
+        MethodCall(method, arguments),
       ),
       (data) {
         expect(data, isNotNull);
@@ -79,6 +76,20 @@ void main() {
     );
     await response.future;
   }
+
+  Future<void> sendState({
+    int position = 1234,
+    int duration = 60000,
+    double speed = 1,
+    bool playing = true,
+    bool buffering = false,
+    bool seeked = false,
+  }) => sendEvent('state', {
+    ..._snapshot(position: position, duration: duration, speed: speed),
+    'playing': playing,
+    'buffering': buffering,
+    'seeked': seeked,
+  });
 
   setUpAll(() {
     final setting = _MemoryBox()..data[SettingBoxKey.horizontalScreen] = false;
@@ -93,6 +104,8 @@ void main() {
     calls = [];
     results = [];
     wakeLockChanges = 0;
+    acceptPlay = true;
+    lockAcknowledgement = null;
     opens = StreamController<MethodCall>.broadcast(sync: true);
     messenger.setMockMethodCallHandler(
       SystemChannels.platform,
@@ -115,6 +128,8 @@ void main() {
           !results.last.isCompleted) {
         results.last.complete(_snapshot());
       }
+      if (call.method == 'play') return acceptPlay;
+      if (call.method == 'lock') await lockAcknowledgement;
       return null;
     });
     // Native-first selection intentionally has no mpv controller.
@@ -183,6 +198,47 @@ void main() {
       await playback;
     },
   );
+
+  test('a background open is deferred without a playback failure', () async {
+    final opened = opens.stream.first;
+    final deferred = controller.play();
+    await opened;
+    results.single.completeError(PlatformException(code: 'background'));
+    await deferred;
+
+    expect(controller.playerStatus, PlayerStatus.paused);
+    expect(controller.dataStatus.value, DataStatus.loaded);
+    expect(controller.isBuffering.value, isFalse);
+    expect(controller.media3Opening.value, isFalse);
+
+    final nextOpen = opens.stream.first;
+    final manualPlayback = controller.play();
+    await nextOpen;
+    await sendState();
+    expect(controller.playerStatus, PlayerStatus.playing);
+    results.last.complete(_snapshot());
+    await manualPlayback;
+  });
+
+  test('declined native play requests leave the controller paused', () async {
+    acceptPlay = false;
+    final opened = opens.stream.first;
+    final playback = controller.play();
+    await opened;
+    await controller.play();
+    await sendState(playing: false);
+    expect(controller.playerStatus, PlayerStatus.paused);
+
+    await controller.play();
+    expect(controller.playerStatus, PlayerStatus.paused);
+    expect(calls.map((call) => call.method), ['open', 'play', 'play']);
+
+    acceptPlay = true;
+    await controller.play();
+    expect(controller.playerStatus, PlayerStatus.playing);
+    results.single.complete(_snapshot());
+    await playback;
+  });
 
   test(
     'startup commands wait for native readiness and retain latest intent',
@@ -265,6 +321,47 @@ void main() {
   });
 
   test(
+    'native backward seek restarts the throttled playback heartbeat',
+    () async {
+      final heartbeats = <int>[];
+      final lastHeartbeat = Completer<void>();
+      Request();
+      final interceptor = InterceptorsWrapper(
+        onRequest: (options, handler) {
+          expect(options.path, Api.heartBeat);
+          final progress = (options.data as Map)['played_time'] as int;
+          heartbeats.add(progress);
+          if (progress == 310) lastHeartbeat.complete();
+          handler.resolve(Response(requestOptions: options, statusCode: 200));
+        },
+      );
+      Request.dio.interceptors.insert(0, interceptor);
+      addTearDown(() => Request.dio.interceptors.remove(interceptor));
+      controller
+        ..enableHeart = true
+        ..cid = 123;
+      final opened = opens.stream.first;
+      final playback = controller.play();
+      await opened;
+
+      Future<void> update(int seconds, {bool seeked = false}) =>
+          sendState(position: seconds * 1000, duration: 400000, seeked: seeked);
+
+      for (final second in [300, 301, 304, 305]) {
+        await update(second);
+      }
+      await update(60, seeked: true);
+      for (final second in [61, 64, 65, 66, 69, 70, 310]) {
+        await update(second);
+      }
+      await lastHeartbeat.future;
+      expect(heartbeats, [300, 305, 65, 70, 310]);
+      results.single.complete(_snapshot(position: 310000, duration: 400000));
+      await playback;
+    },
+  );
+
+  test(
     'completion listeners can repeat after the session is cleared',
     () async {
       Future<void>? repeatedPlayback;
@@ -342,4 +439,47 @@ void main() {
       expect(controller.isDesktopPip, isFalse);
     },
   );
+
+  testWidgets('F waits for native unlock before leaving fullscreen', (
+    tester,
+  ) async {
+    final playback = controller.play();
+    await tester.pump();
+    await sendState();
+    controller.isFullScreen.value = true;
+    await sendEvent('lock', true);
+    final unlock = Completer<void>();
+    lockAcknowledgement = unlock.future;
+    calls.clear();
+
+    await tester.pumpWidget(
+      material.MaterialApp(
+        home: PlayerFocus(
+          plPlayerController: controller,
+          onSendDanmaku: () {},
+          child: const SizedBox.shrink(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
+    expect(calls.map((call) => call.method), ['lock']);
+    expect(calls.single.arguments, isFalse);
+    expect(controller.controlsLock.value, isTrue);
+    expect(controller.isFullScreen.value, isTrue);
+
+    await sendEvent('lock', false);
+    await tester.pump();
+    expect(controller.controlsLock.value, isFalse);
+    expect(controller.isFullScreen.value, isTrue);
+
+    unlock.complete();
+    await tester.pump();
+    expect(controller.isFullScreen.value, isFalse);
+
+    results.single.complete(_snapshot());
+    await tester.pump();
+    await playback;
+    await tester.pump();
+  });
 }

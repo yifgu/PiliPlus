@@ -54,7 +54,12 @@ class Media3Player {
     bool quickDoubleTap = true,
     double longPressSpeed = 3,
     int accentColor = 0xFFFFFFFF,
-    void Function(Media3PlaybackResult state, bool playing, bool buffering)?
+    void Function(
+      Media3PlaybackResult state,
+      bool playing,
+      bool buffering,
+      bool seeked,
+    )?
     onState,
     Future<void> Function()? onFullscreen,
     Future<void> Function()? onBack,
@@ -74,6 +79,7 @@ class Media3Player {
               Media3PlaybackResult.fromMap(state),
               state['playing'] as bool,
               state['buffering'] as bool,
+              state['seeked'] as bool? ?? false,
             );
           case 'fullscreen':
             await onFullscreen?.call();
@@ -115,7 +121,14 @@ class Media3Player {
 
   static Future<void> close() => channel.invokeMethod<void>('close');
   static Future<void> pause() => channel.invokeMethod<void>('pause');
-  static Future<void> play() => channel.invokeMethod<void>('play');
+  static Future<bool> play() async {
+    final accepted = await channel.invokeMethod<Object?>('play');
+    if (accepted is! bool) {
+      throw const FormatException('Invalid Media3 play result');
+    }
+    return accepted;
+  }
+
   static Future<void> seek(Duration position) =>
       channel.invokeMethod<void>('seek', position.inMilliseconds);
   static Future<void> setSpeed(double speed) =>

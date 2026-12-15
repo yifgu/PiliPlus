@@ -207,14 +207,30 @@ void main() {
     },
   );
 
+  test('native play requires an explicit acceptance result', () async {
+    Object? result;
+    messenger.setMockMethodCallHandler(Media3Player.channel, (_) async {
+      return result;
+    });
+
+    for (final accepted in [true, false]) {
+      result = accepted;
+      expect(await Media3Player.play(), accepted);
+    }
+    for (final invalid in [null, 'false']) {
+      result = invalid;
+      await expectLater(Media3Player.play(), throwsFormatException);
+    }
+  });
+
   test('embedded playback commands use the native session', () async {
     final calls = <MethodCall>[];
     messenger.setMockMethodCallHandler(Media3Player.channel, (call) async {
       calls.add(call);
-      return null;
+      return call.method == 'play' ? false : null;
     });
     await Media3Player.pause();
-    await Media3Player.play();
+    expect(await Media3Player.play(), isFalse);
     await Media3Player.seek(const Duration(seconds: 42));
     await Media3Player.setSpeed(1.5);
     await Media3Player.setLocked(true);
@@ -260,6 +276,7 @@ void main() {
       Media3PlaybackResult? state;
       bool? playing;
       bool? buffering;
+      bool? seeked;
       bool? locked;
       var fullscreen = 0;
       var back = 0;
@@ -268,10 +285,11 @@ void main() {
         position: Duration.zero,
         speed: 1,
         headers: {},
-        onState: (value, isPlaying, isBuffering) {
+        onState: (value, isPlaying, isBuffering, wasSeeked) {
           state = value;
           playing = isPlaying;
           buffering = isBuffering;
+          seeked = wasSeeked;
         },
         onFullscreen: () async {
           fullscreen++;
@@ -287,7 +305,7 @@ void main() {
           position: Duration.zero,
           speed: 1,
           headers: {},
-          onState: (_, _, _) => fail('Rejected session received state'),
+          onState: (_, _, _, _) => fail('Rejected session received state'),
           onFullscreen: () async => fail('Rejected session went fullscreen'),
           onBack: () async => fail('Rejected session navigated back'),
           onLock: (_) => fail('Rejected session received lock'),
@@ -309,12 +327,19 @@ void main() {
       expect(state?.speed, 1.25);
       expect(playing, isTrue);
       expect(buffering, isFalse);
+      expect(seeked, isFalse);
       await send(
         'state',
-        arguments: {...snapshot, 'playing': false, 'buffering': true},
+        arguments: {
+          ...snapshot,
+          'playing': false,
+          'buffering': true,
+          'seeked': true,
+        },
       );
       expect(playing, isFalse);
       expect(buffering, isTrue);
+      expect(seeked, isTrue);
       await send('fullscreen');
       await send('back');
       await send('lock', arguments: true);

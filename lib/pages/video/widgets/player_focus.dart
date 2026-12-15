@@ -196,7 +196,9 @@ class PlayerFocus extends StatelessWidget {
 
         case LogicalKeyboardKey.keyF:
           final isFullScreen = this.isFullScreen;
-          if (isFullScreen && plPlayerController.controlsLock.value) {
+          if (isFullScreen &&
+              !plPlayerController.useMedia3.value &&
+              plPlayerController.controlsLock.value) {
             plPlayerController
               ..controlsLock.value = false
               ..showControls.value = false;

@@ -22,6 +22,7 @@ internal class Media3Bridge(
 ) : FlutterPlugin, ActivityAware {
     private lateinit var channel: MethodChannel
     private var activity: Activity? = null
+    private var activityForeground = false
     private var session: Media3Session? = null
     private var container: FrameLayout? = null
 
@@ -71,9 +72,16 @@ internal class Media3Bridge(
     }
 
     private fun detachActivity() {
+        activityForeground = false
         session?.close()
         container = null
         activity = null
+    }
+
+    fun setActivityForeground(owner: Activity, foreground: Boolean) {
+        if (activity !== owner) return
+        activityForeground = foreground
+        session?.setForeground(foreground)
     }
 
     private fun attach() {
@@ -91,6 +99,10 @@ internal class Media3Bridge(
                 val activity = activity
                 if (activity == null) {
                     result.error("detached", "Flutter activity is not attached", null)
+                    return
+                }
+                if (!activityForeground) {
+                    result.error("background", "Media3 requires a foreground activity", null)
                     return
                 }
                 if (session != null) {
@@ -114,6 +126,7 @@ internal class Media3Bridge(
                 }
                 session = playback
                 attach()
+                playback.setForeground(activityForeground)
                 playback.start()
             }
             "close" -> {
@@ -121,12 +134,11 @@ internal class Media3Bridge(
                 result.success(null)
             }
             "pause" -> {
-                pause()
+                session?.pause()
                 result.success(null)
             }
             "play" -> {
-                session?.play()
-                result.success(null)
+                result.success(session?.play() ?: false)
             }
             "lock" -> {
                 val locked = call.arguments
@@ -158,10 +170,6 @@ internal class Media3Bridge(
             }
             else -> result.notImplemented()
         }
-    }
-
-    fun pause() {
-        session?.pause()
     }
 
     companion object {
