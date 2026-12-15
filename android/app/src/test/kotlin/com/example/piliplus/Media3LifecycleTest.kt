@@ -5,8 +5,12 @@ import android.app.Application
 import android.content.pm.ActivityInfo
 import android.view.View
 import android.widget.FrameLayout
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -25,6 +29,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.AdditionalAnswers
 import org.mockito.ArgumentCaptor
 import org.mockito.Mockito
 import org.mockito.Mockito.`when`
@@ -45,6 +50,7 @@ class Media3LifecycleTest {
     private val binding = Mockito.mock(FlutterPlugin.FlutterPluginBinding::class.java)
     private val events = mutableListOf<MethodCall>()
     private lateinit var playback: Media3Session
+    private lateinit var playbackDelegate: Media3Session
     private val bridge = Media3Bridge { owner, request, onEvent, onClosed ->
         // Exercise real session/control lifecycle without requiring a Dolby Vision decoder.
         val session = Media3Session(owner, request, onEvent, onClosed)
@@ -52,9 +58,11 @@ class Media3LifecycleTest {
             owner, session.view, session.view.findViewById(R.id.media3_player), request, onEvent,
         )
         ReflectionHelpers.setField(session, "controls", controls)
-        Mockito.spy(session).also {
+        playback = session
+        // The progress listener captures this session, so delegate rather than copy it.
+        Mockito.mock(Media3Session::class.java, AdditionalAnswers.delegatesTo<Any>(session)).also {
             Mockito.doNothing().`when`(it).start()
-            playback = it
+            playbackDelegate = it
         }
     }
     private lateinit var handler: BinaryMessenger.BinaryMessageHandler
@@ -91,11 +99,37 @@ class Media3LifecycleTest {
         factory = factories.value
     }
 
-    private fun attachActivity(owner: Activity = activity, reattach: Boolean = false) {
+    private fun attachActivity(
+        owner: Activity = activity,
+        reattach: Boolean = false,
+        foreground: Boolean = true,
+    ) {
         val binding = Mockito.mock(ActivityPluginBinding::class.java)
         `when`(binding.activity).thenReturn(owner)
         if (reattach) bridge.onReattachedToActivityForConfigChanges(binding)
         else bridge.onAttachedToActivity(binding)
+        if (foreground) bridge.setActivityForeground(owner, true)
+    }
+
+    private fun startMainActivity(): MainActivity {
+        // FlutterActivity constructs its LifecycleRegistry, but normally installs the
+        // delegate in onCreate. Supply a no-op delegate instead of starting the engine.
+        val owner = Robolectric.buildActivity(MainActivity::class.java).get()
+        val delegateField = FlutterActivity::class.java.getDeclaredField("delegate").apply {
+            isAccessible = true
+        }
+        val delegate = Mockito.mock(delegateField.type)
+        `when`(ReflectionHelpers.callInstanceMethod<Boolean>(delegate, "isAttached")).thenReturn(true)
+        delegateField.set(owner, delegate)
+        attachActivity(owner, foreground = false)
+        ReflectionHelpers.setField(owner, "media3Bridge", bridge)
+        ReflectionHelpers.callInstanceMethod<Void>(owner, "onStart")
+        return owner
+    }
+
+    private fun mockPlayer(): ExoPlayer = Mockito.mock(ExoPlayer::class.java).also {
+        `when`(it.playbackParameters).thenReturn(PlaybackParameters.DEFAULT)
+        ReflectionHelpers.setField(playback, "player", it)
     }
 
     private fun command(method: String, arguments: Any? = null): Reply {
@@ -138,6 +172,67 @@ class Media3LifecycleTest {
 
         assertSame(Media3Bridge.forEngine(engine), Media3Bridge.forEngine(engine))
         Mockito.verify(plugins, Mockito.times(1)).add(matching(FlutterPlugin::class.java))
+    }
+
+    @Test
+    fun stoppedActivityRejectsDelayedOpenUntilAForegroundRequest() {
+        attachEngine()
+        val owner = startMainActivity()
+        ReflectionHelpers.callInstanceMethod<Void>(owner, "onStop")
+
+        assertEquals("background", assertThrows(FlutterException::class.java) { open().value() }.code)
+        assertFalse(::playback.isInitialized)
+
+        ReflectionHelpers.callInstanceMethod<Void>(owner, "onStart")
+        assertFalse(::playback.isInitialized)
+        val result = open()
+        Mockito.verify(playbackDelegate).start()
+        command("close")
+        assertEquals(1, result.count)
+    }
+
+    @Test
+    fun stopPausesAndPlayCommandsOnlyWorkAfterReturningToTheForeground() {
+        attachEngine()
+        val owner = startMainActivity()
+        open()
+        val player = mockPlayer()
+
+        ReflectionHelpers.callInstanceMethod<Void>(owner, "onStop")
+        Mockito.verify(player).pause()
+        assertEquals(false, command("play").value())
+        Mockito.verify(player, Mockito.never()).play()
+
+        ReflectionHelpers.callInstanceMethod<Void>(owner, "onStart")
+        Mockito.verify(player, Mockito.never()).play()
+        assertEquals(true, command("play").value())
+        Mockito.verify(player).play()
+        command("close")
+    }
+
+    @Test
+    fun stateOnlyMarksSeekDiscontinuitiesAndDoesNotRepeatTheMarker() {
+        attachEngine()
+        attachActivity()
+        open()
+        val player = mockPlayer()
+        val listener = ReflectionHelpers.getField<Player.Listener>(playback, "progressListener")
+        val position = Mockito.mock(Player.PositionInfo::class.java)
+        val playerEvents = Mockito.mock(Player.Events::class.java)
+        `when`(player.currentPosition).thenReturn(300000L, 60000L, 59000L, 61000L)
+
+        listener.onPositionDiscontinuity(position, position, Player.DISCONTINUITY_REASON_INTERNAL)
+        listener.onEvents(player, playerEvents)
+        listener.onPositionDiscontinuity(position, position, Player.DISCONTINUITY_REASON_SEEK)
+        listener.onEvents(player, playerEvents)
+        listener.onPositionDiscontinuity(position, position, Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
+        listener.onEvents(player, playerEvents)
+        listener.onEvents(player, playerEvents)
+
+        val states = events.filter { it.method == "state" }.map { it.arguments as Map<*, *> }
+        assertEquals(listOf(300000L, 60000L, 59000L, 61000L), states.map { it["positionMs"] })
+        assertEquals(listOf(false, true, true, false), states.map { it["seeked"] })
+        command("close")
     }
 
     @Test
@@ -226,10 +321,15 @@ class Media3LifecycleTest {
 
         val detached = open()
         assertEquals("detached", assertThrows(FlutterException::class.java) { detached.value() }.code)
-        attachActivity(reattach = true)
+        val replacement = Robolectric.buildActivity(Activity::class.java).setup().get()
+        attachActivity(replacement, reattach = true, foreground = false)
+        bridge.setActivityForeground(activity, true)
+        assertEquals("background", assertThrows(FlutterException::class.java) { open().value() }.code)
+        bridge.setActivityForeground(replacement, true)
+        bridge.setActivityForeground(activity, false)
         val next = open()
         assertNull(playback.view.parent)
-        host.addView(factory.create(activity, 2, null).view)
+        replacement.setContentView(factory.create(replacement, 2, null).view)
         assertTrue(playback.view.isAttachedToWindow)
         bridge.onDetachedFromActivity()
         assertEquals(1, next.count)

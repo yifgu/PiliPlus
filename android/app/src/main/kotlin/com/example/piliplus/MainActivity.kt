@@ -20,8 +20,13 @@ class MainActivity : AudioServiceActivity() {
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
+    override fun onStart() {
+        super.onStart()
+        media3Bridge?.setActivityForeground(this, true)
+    }
+
     override fun onStop() {
-        media3Bridge?.pause()
+        media3Bridge?.setActivityForeground(this, false)
         super.onStop()
     }
 

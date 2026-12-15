@@ -61,7 +61,7 @@ import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:easy_debounce/easy_throttle.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/services.dart'
-    show DeviceOrientation, HapticFeedback, KeyDownEvent;
+    show DeviceOrientation, HapticFeedback, KeyDownEvent, PlatformException;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:flutter_volume_controller/flutter_volume_controller.dart';
 import 'package:get/get.dart';
@@ -1124,7 +1124,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Future.wait<void>([
       if (seek != null) Media3Player.seek(seek),
       if (speed != null) Media3Player.setSpeed(speed),
-      if (playing != null) playing ? Media3Player.play() : Media3Player.pause(),
+      if (playing == true) Media3Player.play(),
+      if (playing == false) Media3Player.pause(),
     ]).catchError((Object error, StackTrace stackTrace) {
       if (_isCurrentSource(generation)) {
         _reportMedia3Error(error, stackTrace);
@@ -1167,14 +1168,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                     ? colors.inversePrimary
                     : colors.primary)
                 .toARGB32(),
-        onState: (state, playing, buffering) {
+        onState: (state, playing, buffering, seeked) {
           if (!_isCurrentSource(generation)) return;
           final opening = media3Opening.value;
           // A state event is emitted only after the native command target exists.
           media3Active.value = true;
           media3Opening.value = false;
           isBuffering.value = buffering;
-          final status = (_media3PendingPlaying ?? playing)
+          final status = (playing && _media3PendingPlaying != false)
               ? PlayerStatus.playing
               : PlayerStatus.paused;
           final seek = _media3PendingSeek;
@@ -1182,6 +1183,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           if (opening) _flushMedia3Commands(generation);
           final changed = playerStatus != status;
           playerStatus = status;
+          if (seeked && seek == null) _heartDuration = state.position.inSeconds;
           _updateMedia3Snapshot(state, position: seek, speed: speed);
           _updatePlaybackState();
           if (changed || opening) _notifyStatusListeners(status);
@@ -1219,7 +1221,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       });
     } catch (error, stackTrace) {
       if (_isCurrentSource(generation)) {
-        _reportMedia3Error(error, stackTrace);
+        if (error is PlatformException && error.code == 'background') {
+          // A stopped activity declines delayed autoplay; the user can retry in
+          // the foreground without treating this as a decoder or source failure.
+          playerStatus = .paused;
+          isBuffering.value = false;
+          _updatePlaybackState();
+          _notifyStatusListeners(.paused);
+        } else {
+          _reportMedia3Error(error, stackTrace);
+        }
       }
     } finally {
       controlsLock.value = false;
@@ -1516,8 +1527,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         return;
       }
       if (media3Active.value) {
-        await Media3Player.play();
-        playerStatus = .playing;
+        if (await Media3Player.play()) playerStatus = .playing;
         return;
       }
       return _playMedia3();
@@ -1760,23 +1770,24 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   /// 关闭控制栏
-  void onLockControl(bool val) {
+  Future<bool> onLockControl(bool val) async {
     feedBack();
     if (useMedia3.value && media3Active.value) {
-      Media3Player.setLocked(val).catchError((
-        Object error,
-        StackTrace stackTrace,
-      ) {
+      try {
+        await Media3Player.setLocked(val);
+      } catch (error, stackTrace) {
         Utils.reportError(error, stackTrace);
         SmartDialog.showToast('原生播放器锁定状态更新失败：$error');
-      });
-      return;
+        return false;
+      }
+      return true;
     }
     controlsLock.value = val;
     if (!val && showControls.value) {
       showControls.refresh();
     }
     controls = !val;
+    return true;
   }
 
   void _setFullScreen(bool val) {
@@ -1834,8 +1845,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     if (_fsProcessing) return;
     _fsProcessing = true;
-    this.isManualFS = isManualFS;
+    var transition = false;
     try {
+      if (!status &&
+          useMedia3.value &&
+          media3Active.value &&
+          controlsLock.value) {
+        final generation = _sourceGeneration;
+        // Native unlock restores the prior orientation before acknowledging.
+        if (!await onLockControl(false) || !_isCurrentSource(generation)) return;
+      }
+      transition = true;
+      this.isManualFS = isManualFS;
       if (status) {
         if (PlatformUtils.isMobile) {
           hideSystemBar();
@@ -1860,7 +1881,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         }
       }
     } finally {
-      _setFullScreen(status);
+      if (transition) _setFullScreen(status);
       _fsProcessing = false;
     }
   }

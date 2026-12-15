@@ -83,14 +83,17 @@ boosts speed; releasing or leaving the player restores it. Lock disables these
 gestures and locks orientation; tap the video to reveal Unlock. Native video-fit
 choices apply only to the current native session.
 In fullscreen, system Back first unlocks locked native controls; pressing Back
-again exits fullscreen.
+again exits fullscreen. Pressing `F` unlocks native controls before exiting
+fullscreen.
 
 Position, playback state, and speed stay synchronized with PiliPlus, including
 seeks from chapter timestamps. Shared page controls and playback keyboard shortcuts
 target the active player; play/pause, seek, and speed changes made during native
 startup are retained until its session is ready. Completion uses PiliPlus's
-existing repeat/next-episode policy. Leaving the app pauses playback; returning from the background
-requires pressing play. Danmaku, external subtitles, mpv filters, SponsorBlock
+existing repeat/next-episode policy. Leaving the app pauses playback; returning
+from the background requires pressing play. Notification play commands and
+delayed autoplay requests cannot start native playback while the app is in the
+background. Danmaku, external subtitles, mpv filters, SponsorBlock
 skipping, background playback and PiP are not supported in this mode. The UI is
 native rather than the Flutter/mpv widget: swipe brightness/volume/seeking,
 thumbnail previews, custom bottom-control ordering and in-player quality/episode
