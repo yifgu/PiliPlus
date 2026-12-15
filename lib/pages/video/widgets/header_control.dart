@@ -352,29 +352,32 @@ class HeaderControlState extends State<HeaderControl>
                     title: const Text('重载视频', style: titleStyle),
                   ),
                 ],
-                PopupListTile<SuperResolutionType>(
-                  dense: true,
-                  leading: const Icon(
-                    Icons.stay_current_landscape_outlined,
-                    size: 20,
+                if (plPlayerController.capabilities.supportsShaders)
+                  PopupListTile<SuperResolutionType>(
+                    dense: true,
+                    leading: const Icon(
+                      Icons.stay_current_landscape_outlined,
+                      size: 20,
+                    ),
+                    title: const Text('超分辨率', style: titleStyle),
+                    titleStyle: theme.textTheme.bodyLarge,
+                    value: () {
+                      final value =
+                          plPlayerController.superResolutionType.value;
+                      return (value, value.label);
+                    },
+                    itemBuilder: (_) => enumItemBuilder(
+                      SuperResolutionType.values,
+                    ),
+                    onSelected: (value, setState) {
+                      plPlayerController.setShader(value);
+                      setState();
+                    },
+                    descPosType: .subtitle,
+                    descStyle: subTitleStyle,
                   ),
-                  title: const Text('超分辨率', style: titleStyle),
-                  titleStyle: theme.textTheme.bodyLarge,
-                  value: () {
-                    final value = plPlayerController.superResolutionType.value;
-                    return (value, value.label);
-                  },
-                  itemBuilder: (_) => enumItemBuilder(
-                    SuperResolutionType.values,
-                  ),
-                  onSelected: (value, setState) {
-                    plPlayerController.setShader(value);
-                    setState();
-                  },
-                  descPosType: .subtitle,
-                  descStyle: subTitleStyle,
-                ),
-                if (PlatformUtils.isMobile)
+                if (PlatformUtils.isMobile &&
+                    plPlayerController.capabilities.supportsPlayerVolume)
                   if (plPlayerController.videoPlayerController
                       case final player?)
                     Builder(
@@ -467,16 +470,19 @@ class HeaderControlState extends State<HeaderControl>
                               onTap: () {
                                 plPlayerController.onlyPlayAudio.value =
                                     !onlyPlayAudio;
-                                final player =
-                                    plPlayerController.videoPlayerController!;
-                                if (onlyPlayAudio &&
-                                    player.state.tracks.video.length <= 2) {
-                                  videoDetailCtr.playerInit();
+                                if (plPlayerController.videoPlayerController
+                                    case final player?) {
+                                  if (onlyPlayAudio &&
+                                      player.state.tracks.video.length <= 2) {
+                                    videoDetailCtr.playerInit();
+                                  } else {
+                                    player.setProperty(
+                                      'file-local-options/vid',
+                                      onlyPlayAudio ? 'auto' : 'no',
+                                    );
+                                  }
                                 } else {
-                                  player.setProperty(
-                                    'file-local-options/vid',
-                                    onlyPlayAudio ? 'auto' : 'no',
-                                  );
+                                  videoDetailCtr.playerInit();
                                 }
                               },
                               text: " 听视频 ",
@@ -484,7 +490,8 @@ class HeaderControlState extends State<HeaderControl>
                             );
                           },
                         ),
-                      if (PlatformUtils.isMobile)
+                      if (PlatformUtils.isMobile &&
+                          plPlayerController.capabilities.supportsBackgroundPlay)
                         Obx(
                           () => ActionRowLineItem(
                             iconData: Icons.play_circle_outline,
@@ -585,40 +592,41 @@ class HeaderControlState extends State<HeaderControl>
                   leading: const Icon(Icons.subtitles_outlined, size: 20),
                   title: const Text('字幕设置', style: titleStyle),
                 ),
-                ListTile(
-                  dense: true,
-                  onTap: () async {
-                    Get.back();
-                    try {
-                      final result = await FilePicker.pickFile(
-                        type: .custom,
-                        allowedExtensions: SubtitleUtils.exts,
-                      );
-                      if (result != null) {
-                        final file = result.xFile;
-                        final path = file.path;
-                        final name = file.name;
-                        final length = videoDetailCtr.subtitles.length;
-                        await videoDetailCtr.loadFileSubtitle(
-                          path: path,
-                          fileName: name,
+                if (plPlayerController.capabilities.supportsSubtitles)
+                  ListTile(
+                    dense: true,
+                    onTap: () async {
+                      Get.back();
+                      try {
+                        final result = await FilePicker.pickFile(
+                          type: .custom,
+                          allowedExtensions: SubtitleUtils.exts,
                         );
-                        videoDetailCtr.subtitles.add(
-                          Subtitle(
-                            id: null,
-                            lan: '',
-                            lanDoc: name.split('.').firstOrNull ?? name,
-                          ),
-                        );
-                        await videoDetailCtr.setSubtitle(length + 1);
+                        if (result != null) {
+                          final file = result.xFile;
+                          final path = file.path;
+                          final name = file.name;
+                          final length = videoDetailCtr.subtitles.length;
+                          await videoDetailCtr.loadFileSubtitle(
+                            path: path,
+                            fileName: name,
+                          );
+                          videoDetailCtr.subtitles.add(
+                            Subtitle(
+                              id: null,
+                              lan: '',
+                              lanDoc: name.split('.').firstOrNull ?? name,
+                            ),
+                          );
+                          await videoDetailCtr.setSubtitle(length + 1);
+                        }
+                      } catch (e) {
+                        SmartDialog.showToast('加载失败: $e');
                       }
-                    } catch (e) {
-                      SmartDialog.showToast('加载失败: $e');
-                    }
-                  },
-                  leading: const Icon(Icons.file_open_outlined, size: 20),
-                  title: const Text('加载字幕', style: titleStyle),
-                ),
+                    },
+                    leading: const Icon(Icons.file_open_outlined, size: 20),
+                    title: const Text('加载字幕', style: titleStyle),
+                  ),
                 if (!videoDetailCtr.isFileSource &&
                     videoDetailCtr.subtitles.isNotEmpty)
                   ListTile(
@@ -630,13 +638,15 @@ class HeaderControlState extends State<HeaderControl>
                     leading: const Icon(Icons.download_outlined, size: 20),
                     title: const Text('保存字幕', style: titleStyle),
                   ),
-                if (plPlayerController.videoPlayerController case final player?)
-                  ListTile(
-                    dense: true,
-                    title: const Text('播放信息', style: titleStyle),
-                    leading: const Icon(Icons.info_outline, size: 20),
-                    onTap: () => showPlayerInfo(context, player: player),
-                  ),
+                if (plPlayerController.capabilities.supportsPlaybackInfo)
+                  if (plPlayerController.videoPlayerController
+                      case final player?)
+                    ListTile(
+                      dense: true,
+                      title: const Text('播放信息', style: titleStyle),
+                      leading: const Icon(Icons.info_outline, size: 20),
+                      onTap: () => showPlayerInfo(context, player: player),
+                    ),
                 ListTile(
                   dense: true,
                   onTap: () {

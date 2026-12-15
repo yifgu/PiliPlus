@@ -37,28 +37,28 @@ import java.io.File
 internal class Media3Session(
     private val activity: Activity,
     private val request: Media3Request,
-    private val onEvent: (String, Any?) -> Unit,
-    private val onClosed: (Map<String, Any?>) -> Unit,
+    private val onEvent: (Media3Event) -> Unit,
+    private val onClosed: (Media3Event.Closed) -> Unit,
 ) {
+    val sessionId: Long = request.sessionId
     val view = LayoutInflater.from(ContextThemeWrapper(activity, R.style.Media3PlayerTheme))
         .inflate(R.layout.media3_player, null) as ViewGroup
     private var player: ExoPlayer? = null
     private val playerView = view.findViewById<PlayerView>(R.id.media3_player)
     private var controls: Media3Controls? = null
     private var positionMs = request.positionMs
-    private var durationMs = 0L
+    private var durationMs: Long? = null
     private var speed = request.speed
-    private var completed = false
+    private var closeReason = Media3CloseReason.CLOSED
     private var returning = false
     private var foreground = false
-    private var seeked = false
     private var playbackError: String? = null
     private val handler = Handler(Looper.getMainLooper())
     private val previousColorMode = if (Build.VERSION.SDK_INT >= 26) activity.window.colorMode else 0
     private val progress = object : Runnable {
         override fun run() {
             if (returning) return
-            publishState()
+            publishSnapshot()
             handler.postDelayed(this, 500)
         }
     }
@@ -68,14 +68,70 @@ internal class Media3Session(
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
+            if (returning) return
             if (reason == Player.DISCONTINUITY_REASON_SEEK ||
                 reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
-                seeked = true
+                val targetMs = if (newPosition.positionMs != C.TIME_UNSET && newPosition.positionMs >= 0) {
+                    newPosition.positionMs
+                } else {
+                    player?.currentPosition?.coerceAtLeast(0) ?: positionMs
+                }
+                positionMs = targetMs
+                onEvent(
+                    Media3Event.Seek(
+                        sessionId = sessionId,
+                        positionMs = targetMs,
+                        reason = if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                            Media3SeekReason.SEEK
+                        } else {
+                            Media3SeekReason.SEEK_ADJUSTMENT
+                        },
+                    )
+                )
             }
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
-            publishState()
+            publishSnapshot()
+        }
+    }
+    private val playerListener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            fail("${error.errorCodeName}: ${error.message}", error)
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            playerView.keepScreenOn = isPlaying
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            controls?.updateSpeed()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) controls?.endSpeedBoost()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (!returning && playbackState == Player.STATE_ENDED) {
+                closeReason = Media3CloseReason.COMPLETED
+                close()
+            }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            for (group in tracks.groups) {
+                if (group.type != C.TRACK_TYPE_VIDEO) continue
+                for (index in 0 until group.length) {
+                    if (!group.isTrackSelected(index)) continue
+                    val format = group.getTrackFormat(index)
+                    if (format.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION ||
+                        format.codecs?.let { PROFILE_5.matches(it) } != true) {
+                        fail(activity.getString(R.string.media3_player_wrong_profile))
+                        return
+                    }
+                }
+            }
         }
     }
 
@@ -114,45 +170,7 @@ internal class Media3Session(
                 true,
             )
             exoPlayer.setHandleAudioBecomingNoisy(true)
-            exoPlayer.addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    fail("${error.errorCodeName}: ${error.message}", error)
-                }
-
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    playerView.keepScreenOn = isPlaying
-                }
-
-                override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
-                    controls?.updateSpeed()
-                }
-
-                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                    if (!playWhenReady) controls?.endSpeedBoost()
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_ENDED) {
-                        completed = true
-                        close()
-                    }
-                }
-
-                override fun onTracksChanged(tracks: Tracks) {
-                    for (group in tracks.groups) {
-                        if (group.type != C.TRACK_TYPE_VIDEO) continue
-                        for (index in 0 until group.length) {
-                            if (!group.isTrackSelected(index)) continue
-                            val format = group.getTrackFormat(index)
-                            if (format.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION ||
-                                format.codecs?.let { PROFILE_5.matches(it) } != true) {
-                                fail(activity.getString(R.string.media3_player_wrong_profile))
-                                return
-                            }
-                        }
-                    }
-                }
-            })
+            exoPlayer.addListener(playerListener)
             exoPlayer.addListener(progressListener)
             exoPlayer.addAnalyticsListener(object : AnalyticsListener {
                 override fun onVideoDecoderInitialized(
@@ -195,7 +213,10 @@ internal class Media3Session(
             play()
             exoPlayer.prepare()
             if (playerView.useController) playerView.showController()
-            handler.post(progress)
+            if (!returning) {
+                onEvent(Media3Event.Ready(sessionId))
+                handler.post(progress)
+            }
         } catch (error: MediaCodecUtil.DecoderQueryException) {
             fail(activity.getString(R.string.media3_player_codec_required), error)
         } catch (error: IllegalArgumentException) {
@@ -206,11 +227,12 @@ internal class Media3Session(
     }
 
     private fun capturePosition() {
+        val persistentSpeed = controls?.normalSpeed
         controls?.endSpeedBoost()
         player?.let {
             positionMs = it.currentPosition.coerceAtLeast(0)
             if (it.duration != C.TIME_UNSET) durationMs = it.duration.coerceAtLeast(0)
-            speed = it.playbackParameters.speed
+            speed = persistentSpeed ?: it.playbackParameters.speed
         }
     }
 
@@ -219,52 +241,63 @@ internal class Media3Session(
         if (!foreground) pause()
     }
 
-    fun play(): Boolean {
-        val player = player ?: return false
-        if (!foreground || returning) return false
+    fun play(): Media3CommandResult {
+        if (returning) {
+            return Media3CommandResult.staleSession("Media3 session is closing")
+        }
+        if (!foreground) {
+            return Media3CommandResult.rejectedForeground("Media3 requires a foreground activity")
+        }
+        val player = player
+            ?: return Media3CommandResult.staleSession("Media3 player is not ready")
         player.play()
-        return true
+        return Media3CommandResult.executed()
     }
 
     fun pause() {
+        if (returning) return
         controls?.onStop()
         player?.pause()
     }
 
     fun seek(positionMs: Long) {
+        if (returning) return
         player?.seekTo(positionMs)
     }
 
     fun setSpeed(speed: Float) {
+        if (returning) return
         controls?.endSpeedBoost()
+        this.speed = speed
         player?.setPlaybackSpeed(speed)
     }
 
     fun setLocked(locked: Boolean) {
+        if (returning) return
         controls?.setLocked(locked)
     }
 
-    private fun snapshot(): Map<String, Any?> = mapOf(
-        "positionMs" to positionMs,
-        "durationMs" to durationMs,
-        "speed" to speed.toDouble(),
-        "completed" to completed,
-        "error" to playbackError,
-    )
-
-    private fun publishState() {
+    private fun publishSnapshot() {
         if (returning) return
         player?.let {
             positionMs = it.currentPosition.coerceAtLeast(0)
             if (it.duration != C.TIME_UNSET) durationMs = it.duration.coerceAtLeast(0)
-            val wasSeeked = seeked
-            seeked = false
-            onEvent("state", snapshot() + mapOf(
-                "speed" to it.playbackParameters.speed.toDouble(),
-                "playing" to it.playWhenReady,
-                "buffering" to (it.playbackState == Player.STATE_BUFFERING),
-                "seeked" to wasSeeked,
-            ))
+            val effectiveSpeed = it.playbackParameters.speed
+            val isBoosted = controls?.isSpeedBoosted == true
+            val persistentSpeed = controls?.normalSpeed ?: effectiveSpeed
+            this.speed = persistentSpeed
+            onEvent(
+                Media3Event.Snapshot(
+                    sessionId = sessionId,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
+                    speed = persistentSpeed.toDouble(),
+                    effectiveSpeed = effectiveSpeed.toDouble(),
+                    temporarySpeedBoost = isBoosted,
+                    playing = it.playWhenReady,
+                    buffering = it.playbackState == Player.STATE_BUFFERING,
+                )
+            )
         }
     }
 
@@ -281,12 +314,23 @@ internal class Media3Session(
         playerView.keepScreenOn = false
         (view.parent as? ViewGroup)?.removeView(view)
         if (Build.VERSION.SDK_INT >= 26) activity.window.colorMode = previousColorMode
-        onClosed(snapshot())
+        onClosed(
+            Media3Event.Closed(
+                sessionId = sessionId,
+                reason = closeReason,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                speed = speed.toDouble(),
+                error = playbackError,
+            )
+        )
     }
 
     private fun fail(message: String, cause: Throwable? = null) {
         Log.e("PiliPlusMedia3", message, cause)
+        if (returning) return
         playbackError = message
+        closeReason = Media3CloseReason.FAILED
         close()
     }
 

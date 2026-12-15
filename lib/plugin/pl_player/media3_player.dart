@@ -1,138 +1,191 @@
+import 'dart:async';
+
+import 'package:PiliPlus/plugin/pl_player/media3_protocol.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
-class Media3PlaybackResult {
-  const Media3PlaybackResult({
-    required this.position,
-    required this.duration,
-    required this.speed,
-    required this.completed,
-    this.error,
+class Media3OpenSession {
+  const Media3OpenSession({
+    required this.sessionId,
+    required this.openResult,
+    required this.closed,
   });
 
-  factory Media3PlaybackResult.fromMap(Map<Object?, Object?> value) {
-    if (value
-        case {
-          'positionMs': int position,
-          'durationMs': int duration,
-          'speed': num speed,
-          'completed': bool completed,
-        }
-        when position >= 0 && duration >= 0 && speed.isFinite && speed > 0) {
-      return Media3PlaybackResult(
-        position: Duration(milliseconds: position),
-        duration: Duration(milliseconds: duration),
-        speed: speed.toDouble(),
-        completed: completed,
-        error: value['error'] as String?,
-      );
-    }
-    throw const FormatException('Invalid Media3 playback result');
-  }
-
-  final Duration position;
-  final Duration duration;
-  final double speed;
-  final bool completed;
-  final String? error;
+  final int sessionId;
+  final Media3CommandResult openResult;
+  final Future<Media3ClosedEvent> closed;
 }
 
 class Media3Player {
-  static const channel = MethodChannel('com.example.piliplus/media3');
-  static Object? _activeSession;
+  static const channel = MethodChannel(Media3Protocol.channelName);
 
-  /// Completes when the native session closes, not when playback becomes ready.
-  static Future<Media3PlaybackResult> open({
-    required String video,
-    String? audio,
-    required Duration position,
-    required double speed,
-    required Map<String, String> headers,
-    String title = '',
-    List<double> speeds = const [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3],
-    Duration seekStep = const Duration(seconds: 10),
-    Duration controlsTimeout = const Duration(seconds: 3),
-    bool quickDoubleTap = true,
-    double longPressSpeed = 3,
-    int accentColor = 0xFFFFFFFF,
-    void Function(
-      Media3PlaybackResult state,
-      bool playing,
-      bool buffering,
-      bool seeked,
-    )?
-    onState,
-    Future<void> Function()? onFullscreen,
-    Future<void> Function()? onBack,
-    void Function(bool locked)? onLock,
+  static int _nextSessionId = 0;
+  static int? _activeSessionId;
+  static void Function(Media3Event event)? _activeEventHandler;
+  static Completer<Media3ClosedEvent>? _activeClosedCompleter;
+  static Media3OpenRequest? _activeOpenRequest;
+
+  static int allocateSessionId() => ++_nextSessionId;
+
+  static void _clearActiveSession(int sessionId) {
+    if (_activeSessionId != sessionId) {
+      return;
+    }
+    _activeSessionId = null;
+    _activeEventHandler = null;
+    _activeClosedCompleter = null;
+    _activeOpenRequest = null;
+    channel.setMethodCallHandler(null);
+  }
+
+  static Future<Media3OpenSession> open(
+    Media3OpenRequest request, {
+    int? sessionId,
+    void Function(Media3Event event)? onEvent,
   }) async {
-    if (_activeSession != null) {
-      throw PlatformException(code: 'busy', message: 'Media3 is already open');
+    if (_activeSessionId != null) {
+      throw PlatformException(
+        code: Media3Protocol.busy,
+        message: 'Media3 is already open',
+      );
     }
-    final session = Object();
-    _activeSession = session;
-    try {
-      channel.setMethodCallHandler((call) async {
-        switch (call.method) {
-          case 'state':
-            final state = Map<Object?, Object?>.from(call.arguments as Map);
-            onState?.call(
-              Media3PlaybackResult.fromMap(state),
-              state['playing'] as bool,
-              state['buffering'] as bool,
-              state['seeked'] as bool? ?? false,
-            );
-          case 'fullscreen':
-            await onFullscreen?.call();
-          case 'back':
-            await onBack?.call();
-          case 'lock':
-            onLock?.call(call.arguments as bool);
-          default:
-            throw MissingPluginException(
-              'Unknown Media3 event: ${call.method}',
-            );
+    final resolvedSessionId = sessionId ?? allocateSessionId();
+    validateSessionId(resolvedSessionId);
+    if (resolvedSessionId > _nextSessionId) {
+      _nextSessionId = resolvedSessionId;
+    }
+
+    final closedCompleter = Completer<Media3ClosedEvent>();
+    _activeSessionId = resolvedSessionId;
+    _activeEventHandler = onEvent;
+    _activeClosedCompleter = closedCompleter;
+    _activeOpenRequest = request;
+
+    channel.setMethodCallHandler((call) async {
+      final event = Media3Event.parse(call.method, call.arguments);
+      if (event.sessionId != resolvedSessionId) {
+        return null;
+      }
+      final handler = _activeEventHandler;
+      if (event is Media3ClosedEvent) {
+        // Clear session state before notifying listeners so repeat handlers can reopen immediately.
+        _clearActiveSession(resolvedSessionId);
+        handler?.call(event);
+        if (!closedCompleter.isCompleted) {
+          closedCompleter.complete(event);
         }
-      });
-      final result = await channel.invokeMapMethod<Object?, Object?>('open', {
-        'video': video,
-        if (audio != null && audio.isNotEmpty) 'audio': audio,
-        'positionMs': position.inMilliseconds,
-        'speed': speed,
-        'headers': headers,
-        'title': title,
-        'speeds': speeds,
-        'seekStepMs': seekStep.inMilliseconds,
-        'controlsTimeoutMs': controlsTimeout.inMilliseconds,
-        'quickDoubleTap': quickDoubleTap,
-        'longPressSpeed': longPressSpeed,
-        'accentColor': accentColor,
-      });
-      if (result == null) {
-        throw const FormatException('Missing Media3 playback result');
+      } else {
+        handler?.call(event);
       }
-      return Media3PlaybackResult.fromMap(result);
-    } finally {
-      if (identical(_activeSession, session)) {
-        channel.setMethodCallHandler(null);
-        _activeSession = null;
+      return null;
+    });
+
+    try {
+      final raw = await channel.invokeMethod<Object?>(
+        Media3Protocol.open,
+        request.toChannelArguments(resolvedSessionId),
+      );
+      final openResult = Media3CommandResult.fromMap(raw);
+      if (!openResult.isExecuted) {
+        _clearActiveSession(resolvedSessionId);
+        if (!closedCompleter.isCompleted) {
+          closedCompleter.complete(
+            Media3ClosedEvent(
+              sessionId: resolvedSessionId,
+              reason: Media3CloseReason.closed,
+              position: request.position,
+              duration: null,
+              speed: request.speed,
+            ),
+          );
+        }
       }
+      return Media3OpenSession(
+        sessionId: resolvedSessionId,
+        openResult: openResult,
+        closed: closedCompleter.future,
+      );
+    } catch (_) {
+      _clearActiveSession(resolvedSessionId);
+      rethrow;
     }
   }
 
-  static Future<void> close() => channel.invokeMethod<void>('close');
-  static Future<void> pause() => channel.invokeMethod<void>('pause');
-  static Future<bool> play() async {
-    final accepted = await channel.invokeMethod<Object?>('play');
-    if (accepted is! bool) {
-      throw const FormatException('Invalid Media3 play result');
-    }
-    return accepted;
+  static Future<Media3CommandResult> play(int sessionId) {
+    validateSessionId(sessionId);
+    return _invokeCommand(Media3Protocol.play, {'sessionId': sessionId});
   }
 
-  static Future<void> seek(Duration position) =>
-      channel.invokeMethod<void>('seek', position.inMilliseconds);
-  static Future<void> setSpeed(double speed) =>
-      channel.invokeMethod<void>('speed', speed);
-  static Future<void> setLocked(bool locked) =>
-      channel.invokeMethod<void>('lock', locked);
+  static Future<Media3CommandResult> pause(int sessionId) {
+    validateSessionId(sessionId);
+    return _invokeCommand(Media3Protocol.pause, {'sessionId': sessionId});
+  }
+
+  static Future<Media3CommandResult> seek(int sessionId, Duration position) {
+    validateSessionId(sessionId);
+    validatePosition(position);
+    return _invokeCommand(Media3Protocol.seek, {
+      'sessionId': sessionId,
+      'positionMs': position.inMilliseconds,
+    });
+  }
+
+  static Future<Media3CommandResult> setSpeed(int sessionId, double speed) {
+    validateSessionId(sessionId);
+    validateSpeed(speed);
+    return _invokeCommand(Media3Protocol.speed, {
+      'sessionId': sessionId,
+      'speed': speed,
+    });
+  }
+
+  static Future<Media3CommandResult> setLocked(int sessionId, bool locked) {
+    validateSessionId(sessionId);
+    return _invokeCommand(Media3Protocol.lock, {
+      'sessionId': sessionId,
+      'locked': locked,
+    });
+  }
+
+  static Future<Media3CommandResult> close(int sessionId) async {
+    validateSessionId(sessionId);
+    final result = await _invokeCommand(Media3Protocol.close, {
+      'sessionId': sessionId,
+    });
+    if (!result.isExecuted && _activeSessionId == sessionId) {
+      final completer = _activeClosedCompleter;
+      final request = _activeOpenRequest;
+      _clearActiveSession(sessionId);
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(
+          Media3ClosedEvent(
+            sessionId: sessionId,
+            reason: Media3CloseReason.closed,
+            position: request?.position ?? Duration.zero,
+            duration: null,
+            speed: request?.speed ?? 1.0,
+          ),
+        );
+      }
+    }
+    return result;
+  }
+
+  static Future<Media3CommandResult> _invokeCommand(
+    String method,
+    Map<String, Object?> arguments,
+  ) async {
+    final raw = await channel.invokeMethod<Object?>(method, arguments);
+    return Media3CommandResult.fromMap(raw);
+  }
+
+  @visibleForTesting
+  static void resetForTesting() {
+    _activeSessionId = null;
+    _activeEventHandler = null;
+    _activeClosedCompleter = null;
+    _activeOpenRequest = null;
+    _nextSessionId = 0;
+    channel.setMethodCallHandler(null);
+  }
 }

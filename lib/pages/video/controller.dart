@@ -155,6 +155,7 @@ class VideoDetailController extends GetxController
   int calcRotate(int value) => (_rotate! + value) % 360;
   set rotate(int value) {
     if (_rotate == value) return;
+    if (!plPlayerController.capabilities.supportsRotate) return;
     final player = plPlayerController.videoPlayerController;
     if (player == null) return;
     _rotate = value;
@@ -1087,6 +1088,7 @@ class VideoDetailController extends GetxController
 
   // 设定字幕轨道
   Future<void> setSubtitle(int index) async {
+    if (!plPlayerController.capabilities.supportsSubtitles) return;
     if (index <= 0) {
       await plPlayerController.videoPlayerController?.setSubtitleTrack(.no());
       vttSubtitlesIndex.value = index;

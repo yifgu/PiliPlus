@@ -1,3 +1,4 @@
+import 'package:PiliPlus/plugin/pl_player/media3_protocol.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -7,7 +8,7 @@ import 'package:flutter/widgets.dart';
 class Media3VideoView extends StatelessWidget {
   const Media3VideoView({super.key});
 
-  static const viewType = 'com.example.piliplus/media3_view';
+  static const viewType = Media3Protocol.viewType;
 
   @override
   Widget build(BuildContext context) => PlatformViewLink(

@@ -312,12 +312,17 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Keep playing in the PiP window.
     if (Platform.isIOS && IOSPipHelper.isActive) return;
+    if (!plPlayerController.capabilities.supportsBackgroundPlay) {
+      _pauseDueToPauseUponEnteringBackgroundMode = false;
+      return;
+    }
     if (!plPlayerController.continuePlayInBackground.value) {
       if (const <AppLifecycleState>[.paused, .detached].contains(state)) {
-        final player = plPlayerController.videoPlayerController;
-        if (player != null && player.state.playing) {
-          _pauseDueToPauseUponEnteringBackgroundMode = true;
-          plPlayerController.pause();
+        if (plPlayerController.videoPlayerController case final player?) {
+          if (player.state.playing) {
+            _pauseDueToPauseUponEnteringBackgroundMode = true;
+            plPlayerController.pause();
+          }
         }
       } else {
         if (_pauseDueToPauseUponEnteringBackgroundMode) {
@@ -927,8 +932,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
         ..seekToPos = null;
     } else {
       plPlayerController.position.value =
-          plPlayerController.videoPlayerController?.state.position.inSeconds ??
-          0;
+          plPlayerController.currentPosition.inSeconds;
     }
     plPlayerController.onSeekEnd();
   }

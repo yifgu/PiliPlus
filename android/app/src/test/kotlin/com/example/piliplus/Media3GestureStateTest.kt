@@ -1,7 +1,9 @@
 package com.example.piliplus
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Media3GestureStateTest {
@@ -47,20 +49,35 @@ class Media3GestureStateTest {
     @Test
     fun releaseOrLifecycleStopRestoresSpeedExactlyOnce() {
         val state = gestures()
+        assertFalse(state.isSpeedBoosted)
+        assertNull(state.persistentSpeed)
         assertNull(state.startSpeedBoost(1.25f, false))
+        assertFalse(state.isSpeedBoosted)
         assertEquals(3f, state.startSpeedBoost(1.25f, true))
+        assertTrue(state.isSpeedBoosted)
+        assertEquals(1.25f, state.persistentSpeed)
         assertNull(state.startSpeedBoost(3f, true))
         assertEquals(1.25f, state.endSpeedBoost())
+        assertFalse(state.isSpeedBoosted)
+        assertNull(state.persistentSpeed)
         assertNull(state.endSpeedBoost())
         assertEquals(3f, state.startSpeedBoost(2f, true))
+        assertTrue(state.isSpeedBoosted)
+        assertEquals(2f, state.persistentSpeed)
         assertEquals(2f, state.endSpeedBoost())
+        assertFalse(state.isSpeedBoosted)
+        assertNull(state.persistentSpeed)
     }
 
     @Test
     fun automaticBoostDoublesCurrentSpeedWithoutPersistingIt() {
         val state = gestures(speed = 0f)
         assertEquals(3f, state.startSpeedBoost(1.5f, true))
+        assertTrue(state.isSpeedBoosted)
+        assertEquals(1.5f, state.persistentSpeed)
         assertEquals(1.5f, state.endSpeedBoost())
+        assertFalse(state.isSpeedBoosted)
+        assertNull(state.persistentSpeed)
         assertEquals(4f, state.startSpeedBoost(2f, true))
         assertEquals(2f, state.endSpeedBoost())
     }

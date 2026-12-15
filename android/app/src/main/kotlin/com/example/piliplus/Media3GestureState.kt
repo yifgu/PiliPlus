@@ -8,6 +8,12 @@ internal class Media3GestureState(
     var locked = false
     private var normalSpeed: Float? = null
 
+    val isSpeedBoosted: Boolean
+        get() = normalSpeed != null
+
+    val persistentSpeed: Float?
+        get() = normalSpeed
+
     fun doubleTapDirection(x: Float, width: Int): Int? = when {
         locked -> null
         !quickDoubleTap -> 0
