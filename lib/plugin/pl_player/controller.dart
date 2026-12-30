@@ -326,9 +326,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     isFullScreen.value = false;
     if (showWindowTitleBar) window.titleBarStyle = .normal;
     window
+      ..aspectRatio = 0
       ..minimumSize = DeviceUtils.desktopMinSize
-      ..bounds = _lastWindowBounds
-      ..aspectRatio = 0;
+      ..bounds = _lastWindowBounds;
     setAlwaysOnTop(false, window: window);
   }
 
@@ -459,6 +459,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // 弹幕相关配置
   late final enableTapDm = PlatformUtils.isMobile && Pref.enableTapDm;
+  late final enableTwoFingerDoubleTapDm =
+      PlatformUtils.isMobile && Pref.enableTwoFingerDoubleTapDm;
   late RuleFilter filters = Pref.danmakuFilterRule;
   // 关联弹幕控制器
   DanmakuController<DanmakuExtra>? danmakuController;
@@ -1869,18 +1871,54 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
-  bool get isCompleted =>
-      (useMedia3.value
-          ? playerStatus.isCompleted || _media3Backend.snapshot.completed
-          : _videoPlayerController?.state.completed ?? false) ||
-      durationInMilliseconds > 0 &&
-          durationInMilliseconds - positionInMilliseconds <= 50;
+  bool get isCompleted {
+    if (useMedia3.value) {
+      return playerStatus.isCompleted ||
+          _media3Backend.snapshot.completed ||
+          (durationInMilliseconds > 0 &&
+              durationInMilliseconds - positionInMilliseconds <= 50);
+    }
+    // The overlay can rebuild before the native player exists or after disposal.
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return false;
+    return player.state.completed ||
+        (durationInMilliseconds > 0 &&
+            durationInMilliseconds - player.state.position.inMilliseconds <=
+                50);
+  }
+
+  void toggleDanmaku() {
+    final newVal = !enableShowDanmakuAdaptive.value;
+    enableShowDanmakuAdaptive.value = newVal;
+    if (!tempPlayerConf) {
+      setting.put(
+        isLive
+            ? SettingBoxKey.enableShowLiveDanmaku
+            : SettingBoxKey.enableShowDanmaku,
+        newVal,
+      );
+    }
+  }
 
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
+    if (useMedia3.value) {
+      if (!isLive && isCompleted) {
+        await play(repeat: true, hideControls: false);
+      } else if (playerStatus.isPlaying) {
+        await pause();
+      } else {
+        await play(hideControls: false);
+      }
+      return;
+    }
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
     if (!isLive && isCompleted) {
-      await play(repeat: true, hideControls: false);
-    } else if (playerStatus.isPlaying) {
+      await player.seek(Duration.zero);
+      if (_videoPlayerController != player || player.disposed) return;
+      await player.play();
+    } else if (player.state.playing) {
       await pause();
     } else {
       await play(hideControls: false);
